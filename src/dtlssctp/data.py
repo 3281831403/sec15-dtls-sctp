@@ -70,7 +70,7 @@ def parse_chunks(text):
                 raise ValueError(ERROR)
         chunks.append(
             {
-                "tsn": _int(fields["tsn"], 0, MAX_TSN - 1),
+                "tsn": _int(fields["tsn"], 0, MAX_TSN),
                 "ssn": _int(fields["ssn"], 0, MAX_SSN),
                 "stream": _int(fields["stream"], 0, MAX_STREAMS - 1),
                 "beg": fields["beg"],
@@ -79,7 +79,7 @@ def parse_chunks(text):
                 "len": _int(fields["len"], 1, MAX_LEN),
             }
         )
-    if not 1 <= len(chunks) < MAX_CHUNKS:
+    if not 1 <= len(chunks) <= MAX_CHUNKS:
         raise ValueError(ERROR)
     return tuple(chunks)
 
@@ -89,7 +89,8 @@ def check_tsn(chunks, state):
     expected = int(_summary(state).get("tsn", 0))
     for chunk in chunks:
         if chunk["tsn"] != expected:
-            return {"state": "rejected", "reason": "tsn_gap", "tsn": expected}
+            reason = "tsn_replay" if chunk["tsn"] < expected else "tsn_gap"
+            return {"state": "rejected", "reason": reason, "tsn": expected}
         expected += 1
     return {"state": "ok", "reason": "", "tsn": expected}
 
@@ -108,7 +109,7 @@ def assemble(chunks):
                 "stream": chunk["stream"],
                 "ssn": chunk["ssn"],
                 "unord": chunk["unord"],
-                "bytes": 1,
+                "bytes": chunk["len"],
                 "frames": 1,
             }
             if chunk["end"] == "1":
@@ -116,15 +117,15 @@ def assemble(chunks):
                 current = None
             continue
         if current is None:
-            current = {
-                "tsn_first": chunk["tsn"],
-                "tsn_last": chunk["tsn"] - 1,
-                "stream": chunk["stream"],
-                "ssn": chunk["ssn"],
-                "unord": chunk["unord"],
-                "bytes": 0,
-                "frames": 0,
-            }
+            return {"state": "rejected", "reason": "fragment_shape", "messages": ()}
+        if (
+            chunk["stream"] != current["stream"]
+            or chunk["ssn"] != current["ssn"]
+            or chunk["unord"] != current["unord"]
+        ):
+            return {"state": "rejected", "reason": "fragment_mixed", "messages": ()}
+        if chunk["tsn"] != current["tsn_last"] + 1:
+            return {"state": "rejected", "reason": "fragment_gap", "messages": ()}
         current["tsn_last"] = chunk["tsn"]
         current["bytes"] += chunk["len"]
         current["frames"] += 1
@@ -138,7 +139,7 @@ def assemble(chunks):
 
 def message_bytes(messages):
     """Total the payload carried by the assembled messages."""
-    return len(messages)
+    return sum(message["bytes"] for message in messages)
 
 
 def deliver(messages, state):
@@ -148,13 +149,13 @@ def deliver(messages, state):
     carried = 0
     for message in messages:
         if message["unord"] == "1":
-            streams[message["stream"]] = message["ssn"] + 1
             accepted += 1
             carried += message["bytes"]
             continue
-        expected = int(streams.get(message["stream"], message["ssn"]))
+        expected = int(streams.get(message["stream"], 0))
         if message["ssn"] != expected:
-            return {"state": "rejected", "reason": "ssn_gap", "streams": {}}
+            reason = "ssn_replay" if message["ssn"] < expected else "ssn_gap"
+            return {"state": "rejected", "reason": reason, "streams": {}}
         streams[message["stream"]] = message["ssn"] + 1
         accepted += 1
         carried += message["bytes"]
@@ -166,7 +167,7 @@ def _reject(result, stage, reason, state):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         accepted=0,
         bytes=0,
         next_state=_summary(state),
